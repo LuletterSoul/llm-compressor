@@ -4,18 +4,32 @@ from io import BytesIO
 import torch
 from compressed_tensors.offload import dispatch_model
 from datasets import load_dataset
+from tqdm.auto import tqdm
 
-# Note: this is an optional utility for processing vision inputs for qwen.
-# This can be installed via the "qwen" extra
-from qwen_vl_utils import process_vision_info
+# Note: `qwen_vl_utils` is an optional utility for processing vision inputs for Qwen.
+# It may pull in `av` (PyAV) which requires system ffmpeg/libav dev libs.
+# If it's not available, we provide a minimal fallback for image-only usage.
+try:
+    from qwen_vl_utils import process_vision_info  # type: ignore
+except ModuleNotFoundError:
+    def process_vision_info(messages):  # type: ignore
+        # Minimal fallback: extract PIL images from messages; no video support.
+        image_inputs = []
+        for msg in messages:
+            for part in msg.get("content", []):
+                if part.get("type") == "image" and "image" in part:
+                    image_inputs.append(part["image"])
+        return image_inputs, None
+
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 from llmcompressor import oneshot
 from llmcompressor.modifiers.awq import AWQModifier
 
 # Load model.
-model_id = "Qwen/Qwen3-VL-8B-Instruct"
-model = Qwen3VLForConditionalGeneration.from_pretrained(model_id, torch_dtype="auto")
+model_id = "Qwen/Qwen3-VL-2B-Instruct"
+model = Qwen3VLForConditionalGeneration.from_pretrained(
+    model_id, torch_dtype="auto")
 processor = AutoProcessor.from_pretrained(model_id)
 
 # Oneshot arguments
@@ -90,9 +104,103 @@ oneshot(
     sequential_targets=["Qwen3VLTextDecoderLayer"],
 )
 
+# Evaluate MMMU_val after oneshot quantization.
+# MMMU requires short-form multiple choice accuracy.
+
+
+def _mmmu_build_prompt(question, options):
+    # options: dict like {"A": "...", "B": "..."}
+    # Keep the answer format strict for parsing.
+    opts_text = "\n".join([f"{k}. {v}" for k, v in options.items()])
+    return (
+        "You are an expert test-taker. Choose the best answer.\n"
+        f"Question: {question}\n"
+        f"Options:\n{opts_text}\n"
+        "Answer with a single letter (A, B, C, D, E, or F) and nothing else."
+    )
+
+
+@torch.inference_mode()
+def eval_mmmu_val(
+    model,
+    processor,
+    max_samples=128,
+    seed=42,
+    max_new_tokens=4,
+):
+    # Dataset: https://huggingface.co/datasets/MMMU/MMMU
+    # Split "validation" is commonly referred to as MMMU_val.
+    ds_mmmu = load_dataset("MMMU/MMMU", "all", split="validation")
+    ds_mmmu = ds_mmmu.shuffle(seed=seed)
+    if max_samples is not None:
+        ds_mmmu = ds_mmmu.select(range(min(max_samples, len(ds_mmmu))))
+
+    # Ensure the quantized model is properly dispatched/offloaded for generation.
+    dispatch_model(model)
+
+    y_true = []
+    y_pred = []
+
+    for ex in tqdm(ds_mmmu, desc="MMMU_val eval", leave=False):
+        # Some examples may have no image; processor expects images only when present.
+        question = ex["question"]
+        options = ex["options"]  # dict of choices
+        answer = ex["answer"]  # ground truth letter
+
+        prompt_text = _mmmu_build_prompt(question, options)
+
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": prompt_text}]}]
+        if ex.get("image") is not None:
+            buffered = BytesIO()
+            ex["image"].save(buffered, format="PNG")
+            encoded_image = base64.b64encode(
+                buffered.getvalue()).decode("utf-8")
+            base64_qwen = f"data:image;base64,{encoded_image}"
+            messages[0]["content"].insert(
+                0, {"type": "image", "image": base64_qwen})
+
+        prompt = processor.apply_chat_template(
+            messages, add_generation_prompt=True)
+        image_inputs, video_inputs = process_vision_info(messages)
+        inputs = processor(
+            text=[prompt],
+            images=image_inputs,
+            videos=video_inputs,
+            padding=False,
+            truncation=True,
+            return_tensors="pt",
+        ).to(model.device)
+
+        out = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        decoded = processor.decode(out[0], skip_special_tokens=True).strip()
+
+        # Parse first standalone A-F letter from the model output.
+        pred = None
+        for ch in decoded:
+            if ch in ["A", "B", "C", "D", "E", "F"]:
+                pred = ch
+                break
+        if pred is None:
+            pred = "?"
+
+        y_true.append(answer)
+        y_pred.append(pred)
+
+    # accuracy expects label ids; use string labels and compute ourselves to handle "?".
+    correct = sum(int(p == t) for p, t in zip(y_pred, y_true))
+    acc = correct / max(1, len(y_true))
+    return {"accuracy": acc, "num_samples": len(y_true)}
+
+
+print("========== MMMU_val ACCURACY (POST-ONESHOT) ==============")
+mmmu_metrics = eval_mmmu_val(model=model, processor=processor, max_samples=128)
+print(mmmu_metrics)
+print("==========================================================")
+
 # Confirm generations of the quantized model look sane.
 print("========== SAMPLE GENERATION ==============")
-dispatch_model(model)
 messages = [
     {
         "role": "user",
